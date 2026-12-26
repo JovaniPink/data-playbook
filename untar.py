@@ -31,6 +31,7 @@ MANIFEST_NAME = "_manifest.json"
 RESERVED_MEMBER_PATHS = frozenset({MANIFEST_NAME})
 READ_CHUNK_SIZE = 1024 * 1024
 MAX_CONSECUTIVE_METADATA_HEADERS = 64
+MAX_METADATA_HEADER_BYTES = READ_CHUNK_SIZE
 
 
 class ArchiveValidationError(ValueError):
@@ -41,8 +42,26 @@ class PublicationConflict(RuntimeError):
     """An object already exists with content different from this publication."""
 
 
-def _bounded_raw_header_scan(path: Path, *, max_members: int) -> None:
-    """Bound headers tarfile consumes internally before it yields a member."""
+def _skip_bounded(source: Any, count: int) -> None:
+    """Advance a tar stream by exactly count bytes using bounded chunk reads."""
+
+    remaining = count
+    while remaining > 0:
+        chunk = source.read(min(READ_CHUNK_SIZE, remaining))
+        if not chunk:
+            raise ArchiveValidationError("archive ends inside a member payload")
+        remaining -= len(chunk)
+
+
+def _bounded_raw_header_scan(
+    path: Path, *, max_members: int, max_bytes: int = DEFAULT_MAX_BYTES
+) -> None:
+    """Bound headers and payload sizes before tarfile parses or extracts members."""
+
+    if max_members <= 0:
+        raise ArchiveValidationError("max_members must be greater than zero")
+    if max_bytes <= 0:
+        raise ArchiveValidationError("max_bytes must be greater than zero")
 
     with path.open("rb") as raw:
         magic = raw.read(6)
@@ -56,6 +75,7 @@ def _bounded_raw_header_scan(path: Path, *, max_members: int) -> None:
         else open
     )
     count = 0
+    total_bytes = 0
     metadata_chain = 0
     with opener(path, "rb") as source:
         while True:
@@ -92,9 +112,19 @@ def _bounded_raw_header_scan(path: Path, *, max_members: int) -> None:
                 ) from error
             if size < 0:
                 raise ArchiveValidationError("archive contains a negative member size")
+            if type_flag in metadata_types:
+                if size > MAX_METADATA_HEADER_BYTES:
+                    raise ArchiveValidationError(
+                        "archive metadata header exceeds size limit"
+                    )
+            else:
+                total_bytes += size
+                if total_bytes > max_bytes:
+                    raise ArchiveValidationError(
+                        f"archive exceeds the {max_bytes:,} byte limit"
+                    )
             padded_size = ((size + 511) // 512) * 512
-            if len(source.read(padded_size)) != padded_size:
-                raise ArchiveValidationError("archive ends inside a member payload")
+            _skip_bounded(source, padded_size)
 
 
 @dataclass(frozen=True)
@@ -327,7 +357,9 @@ def prepare_archive(
         try:
             destination.mkdir()
             archive_size, archive_sha256 = _snapshot_archive(path, snapshot_path)
-            _bounded_raw_header_scan(snapshot_path, max_members=max_members)
+            _bounded_raw_header_scan(
+                snapshot_path, max_members=max_members, max_bytes=max_bytes
+            )
             with tarfile.open(snapshot_path, "r:*") as archive:
                 members = _inspect_members(
                     archive, max_members=max_members, max_bytes=max_bytes
@@ -362,7 +394,10 @@ def _object_name(prefix: str, relative_path: str) -> str:
 
 
 def _matches_existing(blob: Any, *, sha256: str, size: int) -> bool:
-    blob.reload()
+    try:
+        blob.reload()
+    except NotFound, PreconditionFailed:
+        return False
     metadata = blob.metadata or {}
     if (
         blob.size is None
@@ -441,18 +476,22 @@ def publish_prepared_archive(
 ) -> PublicationResult:
     """Publish validated files create-only and write the manifest last."""
 
+    if not bucket_name or not bucket_name.strip():
+        raise ValueError("bucket name must be non-empty")
     normalized_prefix = _normalise_prefix(prefix)
+    planned_uploads = [
+        (item, _object_name(normalized_prefix, item.path)) for item in prepared.files
+    ]
+    manifest_object = _object_name(normalized_prefix, MANIFEST_NAME)
     storage_client = client or storage.Client(project=project)
     bucket = storage_client.bucket(bucket_name)
     uploaded: list[str] = []
     existing: list[str] = []
 
-    for item in prepared.files:
-        object_name = _object_name(normalized_prefix, item.path)
+    for item, object_name in planned_uploads:
         status = _upload_file(bucket.blob(object_name), item)
         (uploaded if status == "uploaded" else existing).append(object_name)
 
-    manifest_object = _object_name(normalized_prefix, MANIFEST_NAME)
     manifest_status = _upload_manifest(
         bucket.blob(manifest_object), prepared.manifest_bytes()
     )
